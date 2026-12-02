@@ -83,7 +83,7 @@ function drawSpore(ctx, e) {
   ctx.restore();
 }
 
-function drawShard(ctx, e) {
+function drawShard(ctx, e, t) {
   ctx.save();
   ctx.translate(e.x, e.y);
   ctx.rotate(e.rot);
@@ -106,7 +106,34 @@ function drawShard(ctx, e) {
   ctx.lineTo(-e.r * 0.45, 0);
   ctx.closePath();
   ctx.fill();
+  // Splitter: a bright seam down the middle — it is about to break apart.
+  // It pulses as the shard nears the split line, so the break is telegraphed.
+  if (e.split && !e.hasSplit) {
+    const pulse = e.y > 150 ? 0.55 + 0.45 * Math.sin(t * 9) : 0.5;
+    ctx.globalAlpha = pulse;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(0, -e.r);
+    ctx.lineTo(0, e.r);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
   ctx.restore();
+  // Zigzag: a small zigzag trail above the shard — same purple, but its
+  // sideways motion is visible before it veers.
+  if (e.zigzag) {
+    ctx.save();
+    ctx.translate(e.x, e.y);
+    ctx.strokeStyle = 'rgba(216,160,255,0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-8, -e.r - 8);
+    ctx.lineTo(0, -e.r - 16);
+    ctx.lineTo(8, -e.r - 8);
+    ctx.stroke();
+    ctx.restore();
+  }
 }
 
 function drawHeart(ctx, e) {
@@ -150,7 +177,9 @@ function drawPlayer(ctx, state, t) {
   ctx.save();
   ctx.translate(p.x, p.y);
   if (state.shake > 0) {
-    ctx.translate((Math.random() - 0.5) * 6, (Math.random() - 0.5) * 6);
+    // Deterministic shake: a pure function of game time, never Math.random(),
+    // so the same state always renders the same frame.
+    ctx.translate(Math.sin(state.time * 127.1) * 3, Math.cos(state.time * 149.3) * 3);
   }
   if (!blink) {
     ctx.shadowColor = COLORS.player;
@@ -351,7 +380,7 @@ export function draw(ctx, state) {
 
   for (const e of state.entities) {
     if (e.kind === 'spore') drawSpore(ctx, e);
-    else if (e.kind === 'shard') drawShard(ctx, e);
+    else if (e.kind === 'shard') drawShard(ctx, e, state.time);
     else if (e.kind === 'heart') drawHeart(ctx, e);
     else if (e.kind === 'star') drawStarPickup(ctx, e, state.time);
   }

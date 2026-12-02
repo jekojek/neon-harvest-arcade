@@ -13,6 +13,7 @@ export function newGame(seed) {
     time: 0,
     score: 0,
     best: 0,
+    persistBest: true, // false in staged screenshots: no saved best is read or written
     lives: 3,
     wave: 1,
     combo: 0,
@@ -25,10 +26,11 @@ export function newGame(seed) {
       dir: 1,
       dashT: 0,
       dashCd: 0,
+      dashDir: 1,   // latched at dash start: the mouse must not reverse a dash
       invuln: 0,
       trail: 0,
     },
-    entities: [],   // {kind, x, y, vy, vx, r, rot, vr, sway, swaySpeed, split, counted}
+    entities: [],   // {kind, x, y, vy, vx, r, rot, vr, sway, swaySpeed, split, zigzag, hasSplit, nearChecked}
     particles: [],  // {x, y, vx, vy, t, life, color, size}
     floaters: [],   // {x, y, text, color, t, life}
     banner: null,   // {text, t, life}
@@ -48,6 +50,7 @@ export function comboMult(combo) {
 }
 
 function loadBest(state) {
+  if (!state.persistBest) { state.best = 0; return; } // staged scenes: no saved best
   try {
     state.best = Number(window.localStorage.getItem('neon-harvest-best') || 0) || 0;
   } catch {
@@ -56,6 +59,7 @@ function loadBest(state) {
 }
 
 function saveBest(state) {
+  if (!state.persistBest) return; // staged scenes must never write a best score
   try {
     window.localStorage.setItem('neon-harvest-best', String(state.best));
   } catch { /* storage unavailable: best just lives for this session */ }
@@ -114,38 +118,49 @@ export function spawnOne(state, kind, x, y, extra) {
     swaySpeed: range(state.rng, 1.2, 2.6),
     split: false,
     zigzag: false,
-    counted: false,
-    ...extra,
+    hasSplit: false,   // this shard already broke apart (separate from near-miss)
+    nearChecked: false, // this shard already had its near-miss judged
   };
   if (kind === 'shard' && state.wave >= WAVES.zigzagFrom && state.rng() < 0.35) e.zigzag = true;
   if (kind === 'shard' && state.wave >= WAVES.splitterFrom && state.rng() < 0.25) e.split = true;
+  // Explicit overrides win over the random rolls above: a caller that passes
+  // { split: false } must get a shard that never splits (splitter children).
+  Object.assign(e, extra);
   state.entities.push(e);
   return e;
 }
 
 function spawnTick(state) {
-  const r = state.rng();
-  // A stream: a vertical line of spores (wave 4+).
-  if (state.wave >= WAVES.streamFrom && r < 0.12) {
+  // A stream is an independent roll: it must not eat the shard band.
+  if (state.wave >= WAVES.streamFrom && state.rng() < 0.12) {
     const x = range(state.rng, 60, VIEW_W - 60);
     for (let i = 0; i < 5; i += 1) spawnOne(state, 'spore', x + range(state.rng, -8, 8), -24 - i * 34);
     state.spawnedThisWave += 5;
     return;
   }
-  if (r < shardChance(state)) {
+  const r = state.rng();
+  const shard = shardChance(state);
+  if (r < shard) {
     spawnOne(state, 'shard');
     return;
   }
-  if (state.wave >= 3 && r < shardChance(state) + ODDS.star) {
-    spawnOne(state, 'star');
-    state.spawnedThisWave += 1;
-    return;
+  // Only enabled outcomes occupy a band: stars from wave 3, hearts from wave 2.
+  let band = shard;
+  if (state.wave >= 3) {
+    if (r < band + ODDS.star) {
+      spawnOne(state, 'star');
+      return;
+    }
+    band += ODDS.star;
   }
-  if (state.wave >= 2 && r < shardChance(state) + ODDS.star + ODDS.heart) {
-    spawnOne(state, 'heart');
-    state.spawnedThisWave += 1;
-    return;
+  if (state.wave >= 2) {
+    if (r < band + ODDS.heart) {
+      spawnOne(state, 'heart');
+      return;
+    }
+    band += ODDS.heart;
   }
+  // Only spores count toward the wave quota (as the config documents).
   spawnOne(state, 'spore');
   state.spawnedThisWave += 1;
 }
@@ -247,7 +262,11 @@ export function step(state, input, dt) {
   if (input.left) move -= 1;
   if (input.right) move += 1;
   if (move !== 0) p.dir = move;
-  if (input.mouseX !== null && input.mouseX !== undefined) {
+  // Held arrows win over the mouse: while a key is down the drone must not
+  // be dragged back toward a stale pointer position. Mouse attraction is
+  // also suspended mid-dash: the dash is a latched burst in one direction,
+  // and the mouse must not bend it (or flip it) while it runs.
+  if (move === 0 && p.dashT <= 0 && input.mouseX !== null && input.mouseX !== undefined) {
     const dx = input.mouseX - p.x;
     p.x += dx * Math.min(1, PLAYER.mouseLerp * dt);
     if (Math.abs(dx) > 4) p.dir = dx > 0 ? 1 : -1;
@@ -259,10 +278,11 @@ export function step(state, input, dt) {
   if (wantDash && p.dashCd <= 0 && p.dashT <= 0) {
     p.dashT = PLAYER.dashTime;
     p.dashCd = PLAYER.dashCooldown;
+    p.dashDir = p.dir;
     p.invuln = Math.max(p.invuln, PLAYER.dashTime + 0.08);
     burst(state, p.x, p.y, COLORS.player, 8, 160);
   }
-  if (p.dashT > 0) p.x += p.dir * PLAYER.dashSpeed * dt;
+  if (p.dashT > 0) p.x += p.dashDir * PLAYER.dashSpeed * dt;
   p.x = Math.max(24, Math.min(VIEW_W - 24, p.x));
   if (input.clicks) input.clicks.length = 0;
   input.dashKey = false;
@@ -289,42 +309,46 @@ export function step(state, input, dt) {
   // --- entities: fall, sway, split, collide ---
   const prevY = new Map();
   for (const e of state.entities) prevY.set(e, e.y);
+  const newborns = [];   // splitter children: queued, spawned after this loop
+  const splitGone = new Set(); // parents that broke apart and stop falling
   for (const e of state.entities) {
     e.y += e.vy * dt;
     e.rot += e.vr * dt;
     e.sway += e.swaySpeed * dt;
     e.x += Math.sin(e.sway) * FALL.swayAmp * dt * (e.kind === 'spore' ? 1 : 0.6);
     if (e.zigzag) e.x += Math.sin(e.sway * 2.2) * 90 * dt;
-    if (e.split && e.y > 190 && !e.counted) {
-      e.counted = true;
-      spawnOne(state, 'shard', e.x - 26, e.y, { vy: e.vy * 1.1, vx: -55, split: false });
-      spawnOne(state, 'shard', e.x + 26, e.y, { vy: e.vy * 1.1, vx: 55, split: false });
+    if (e.split && e.y > 190 && !e.hasSplit) {
+      e.hasSplit = true;
+      // Children queue until after this loop: they must not be visited
+      // (and split again) in the same update that made them.
+      newborns.push({ x: e.x - 26, y: e.y, vy: e.vy * 1.1, vx: -55 });
+      newborns.push({ x: e.x + 26, y: e.y, vy: e.vy * 1.1, vx: 55 });
       burst(state, e.x, e.y, COLORS.shard, 8, 150);
+      splitGone.add(e); // the parent breaks apart; it does not keep falling
     }
     e.x += (e.vx || 0) * dt;
     if (e.x < 16) { e.x = 16; e.vx = Math.abs(e.vx || 0); }
     if (e.x > VIEW_W - 16) { e.x = VIEW_W - 16; e.vx = -Math.abs(e.vx || 0); }
   }
+  for (const n of newborns) {
+    spawnOne(state, 'shard', n.x, n.y, { vy: n.vy, vx: n.vx, split: false });
+  }
+  if (splitGone.size > 0) state.entities = state.entities.filter((e) => !splitGone.has(e));
 
-  // Near-miss: a shard crosses the drone's line close by without touching.
+  // Collisions with the drone. Stars resolve first: a star clears the
+  // board, and a shard cleared by it must not damage the player later in
+  // this same update.
+  const dead = new Set();
+  let starTouched = false;
   for (const e of state.entities) {
-    if (e.kind !== 'shard' || e.counted) continue;
-    const wasAbove = prevY.get(e) < p.y;
-    const nowBelow = e.y >= p.y;
-    if (wasAbove && nowBelow) {
-      e.counted = true;
-      const d = Math.abs(e.x - p.x);
-      if (d < PLAYER.radius + SCORE.nearMissDist) {
-        state.nearMisses += 1;
-        state.score += SCORE.nearMiss;
-        floater(state, p.x, p.y - 44, `RISIKO +${SCORE.nearMiss}`, COLORS.player);
-        sfxNearMiss();
-      }
+    if (e.kind !== 'star') continue;
+    if (dist(e.x, e.y, p.x, p.y) < e.r + PLAYER.radius - 2) {
+      dead.add(e);
+      starTouched = true;
     }
   }
+  if (starTouched) clearShards(state);
 
-  // Collisions with the drone.
-  const dead = new Set();
   for (const e of state.entities) {
     const d = dist(e.x, e.y, p.x, p.y);
     const touch = d < e.r + PLAYER.radius - 2;
@@ -337,9 +361,6 @@ export function step(state, input, dt) {
       floater(state, e.x, e.y - 18, '+1 NYAWA', COLORS.heart);
       burst(state, e.x, e.y, COLORS.heart, 12, 180);
       dead.add(e);
-    } else if (e.kind === 'star') {
-      dead.add(e);
-      clearShards(state);
     } else if (e.kind === 'shard') {
       if (p.invuln <= 0) {
         loseLife(state, p.x, p.y);
@@ -349,6 +370,28 @@ export function step(state, input, dt) {
     }
   }
   if (dead.size > 0) state.entities = state.entities.filter((e) => !dead.has(e));
+
+  // Near-miss: only after contact is resolved, and only for a shard that
+  // crossed the drone's line this step WITHOUT touching it (a shard that
+  // overlaps the drone — even during invulnerability — pays nothing).
+  if (state.screen === 'play') {
+    for (const e of state.entities) {
+      if (e.kind !== 'shard' || e.nearChecked) continue;
+      const wasAbove = prevY.get(e) < p.y;
+      const nowBelow = e.y >= p.y;
+      if (wasAbove && nowBelow) {
+        e.nearChecked = true;
+        const d = Math.abs(e.x - p.x);
+        const touchDist = e.r + PLAYER.radius - 2;
+        if (d > touchDist && d < PLAYER.radius + SCORE.nearMissDist) {
+          state.nearMisses += 1;
+          state.score += SCORE.nearMiss;
+          floater(state, p.x, p.y - 44, `RISIKO +${SCORE.nearMiss}`, COLORS.player);
+          sfxNearMiss();
+        }
+      }
+    }
+  }
 
   // Things that reach the ground.
   const fallen = [];

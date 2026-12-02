@@ -30,6 +30,7 @@ export function createInput(canvas) {
   });
 
   canvas.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return; // primary button only: left click / touch / pen
     const p = toCanvas(e.clientX, e.clientY);
     state.mouseX = p.x;
     state.mouseY = p.y;
@@ -56,6 +57,17 @@ export function createInput(canvas) {
     if (e.code === 'ArrowLeft' || e.code === 'KeyA') state.left = false;
     if (e.code === 'ArrowRight' || e.code === 'KeyD') state.right = false;
   });
+
+  // Held keys must not stay stuck when the window loses focus (alt-tab,
+  // click outside): clear the held keys and the queued actions.
+  function clearHeld() {
+    state.left = false;
+    state.right = false;
+    state.dashKey = false;
+    state.clicks.length = 0;
+  }
+  window.addEventListener('blur', clearHeld);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) clearHeld(); });
 
   return state;
 }
